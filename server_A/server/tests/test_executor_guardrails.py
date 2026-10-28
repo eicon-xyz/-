@@ -6,6 +6,7 @@
 import pytest
 
 from server.models.schemas import UIElement
+from server.services.executor.diff import compute_diff, has_changes, summarize
 from server.services.executor.grounding import GroundingError, Grounder
 from server.services.executor.recovery import Recovery
 
@@ -197,3 +198,53 @@ def test_disabled_recovery_does_nothing():
     assert r.recover("click", {"element_id": "1"},
                      {"success": False, "error_code": "pattern_failed"}) is None
     assert calls == []
+
+
+# ── 观察差分 ────────────────────────────────────────────────────────────
+
+def test_first_observation_has_no_changes():
+    d = compute_diff(None, [_el("1", [0, 0, 10, 10], "A")])
+    assert d.changes == [] and has_changes(d) is False
+
+
+def test_identical_frames_have_no_changes():
+    els = [_el("1", [0, 0, 10, 10], "A"), _el("2", [20, 20, 10, 10], "B")]
+    d = compute_diff(els, [_el("1", [0, 0, 10, 10], "A"), _el("2", [20, 20, 10, 10], "B")])
+    assert d.changes == []
+
+
+def test_small_drift_is_not_a_change():
+    """同元素在两帧间抖了 3px —— 不该被算成变化，否则 no_change 永远为 0。"""
+    d = compute_diff([_el("1", [0, 0, 10, 10], "A")],
+                     [_el("1", [3, 3, 10, 10], "A")])
+    assert d.changes == []
+
+
+def test_new_element_is_added():
+    d = compute_diff([_el("1", [0, 0, 10, 10], "A")],
+                     [_el("1", [0, 0, 10, 10], "A"), _el("2", [50, 50, 10, 10], "保存")])
+    assert [(c.kind, c.element_id) for c in d.changes] == [("added", "2")]
+
+
+def test_vanished_element_is_removed():
+    d = compute_diff([_el("1", [0, 0, 10, 10], "A"), _el("2", [50, 50, 10, 10], "弹窗")],
+                     [_el("1", [0, 0, 10, 10], "A")])
+    assert [(c.kind, c.description) for c in d.changes] == [("removed", "弹窗")]
+
+
+def test_text_change_is_detected():
+    """同一位置的读数刷新（如计算器 0 -> 7）属于变化。"""
+    d = compute_diff([_el("1", [0, 0, 10, 10], "0", etype="text")],
+                     [_el("1", [0, 0, 10, 10], "7", etype="text")])
+    assert [c.kind for c in d.changes] == ["text_changed"]
+    assert "0 -> 7" in d.changes[0].description
+
+
+def test_summarize_is_empty_when_nothing_changed():
+    d = compute_diff([_el("1", [0, 0, 10, 10], "A")], [_el("1", [0, 0, 10, 10], "A")])
+    assert summarize(d) == ""
+
+
+def test_summarize_describes_changes():
+    d = compute_diff([], [_el("1", [0, 0, 10, 10], "保存")])
+    assert "added" in summarize(d) and "保存" in summarize(d)
