@@ -425,6 +425,31 @@ class UIABridge:
             }
         return None
 
+    def live_window_rect(self) -> Optional[list]:
+        """当前 live 观察根窗口的 rect —— **与 `_snapshot_into` 同一个窗口**。
+
+        必须同源：`_snapshot_into` 取 `self._target_control() or
+        GetForegroundControl()`。若这里改用 `target_window()`（钉住目标，或
+        上一次 snapshot 留下的窗口），就会出现"元素来自 A 窗口、rect 却是
+        B 窗口"的错配 —— 典型场景是弹出模态对话框：前台已切成对话框，但
+        `_last_window_rect` 还是主窗口，于是对话框里的按钮全部被判成
+        "落在活动窗口之外"。
+
+        只读，不触碰任何快照状态（不写 _last_controls / _last_window_rect）。
+        """
+        if not self._available:
+            return None
+        try:
+            fg = self._target_control() or self._auto.GetForegroundControl()
+        except Exception:
+            return None
+        if fg is None:
+            return None
+        try:
+            return list(_control_bbox(fg))
+        except Exception:
+            return None
+
     def pin_target(self, wid: str) -> Optional[dict]:
         """把观察目标钉到指定窗口 id。
 

@@ -88,8 +88,23 @@ class Grounder:
             return []
 
     def _win_rect(self) -> Optional[List[float]]:
+        """活动窗口 rect —— 必须与 live 元素同源。
+
+        优先用 ``bridge.live_window_rect()``，它与 ``_snapshot_into`` 取同一个
+        前台窗口。回退到 ``target_window()`` 只在拿不到时发生：后者可能是
+        "钉住的目标"或"上一次 snapshot 的窗口"，与本次 live 元素不同源会误判
+        （弹出模态对话框时尤其明显：元素来自对话框，rect 却还是主窗口）。
+        """
         if self._bridge is None:
             return None
+        getter = getattr(self._bridge, "live_window_rect", None)
+        if callable(getter):
+            try:
+                rect = getter()
+            except Exception:
+                rect = None
+            if rect and len(rect) >= 4:
+                return list(rect)
         try:
             tw = self._bridge.target_window()
         except Exception:
@@ -97,7 +112,7 @@ class Grounder:
         if not tw:
             return None
         rect = tw.get("rect")
-        return rect if rect and len(rect) >= 4 else None
+        return list(rect) if rect and len(rect) >= 4 else None
 
     # -- 匹配 -----------------------------------------------------------
     def _match_live(self, ref: UIElement, live: List[UIElement]) -> Optional[UIElement]:

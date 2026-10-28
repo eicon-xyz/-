@@ -21,9 +21,10 @@ def _el(eid, bbox, text="", etype="button"):
 class _FakeBridge:
     """只需要 _snapshot_into(store) 与 target_window() 两个方法。"""
 
-    def __init__(self, elements, rect=None, raise_on_snapshot=False):
+    def __init__(self, elements, rect=None, raise_on_snapshot=False, live_rect=None):
         self._els = elements
         self._rect = rect
+        self._live_rect = live_rect
         self._raise = raise_on_snapshot
         self._last_controls = {}          # 护栏绝不能写它
         self._ui_cache = {}
@@ -33,6 +34,9 @@ class _FakeBridge:
         if self._raise:
             raise RuntimeError("uia unavailable")
         return list(self._els)
+
+    def live_window_rect(self):
+        return list(self._live_rect) if self._live_rect else None
 
     def target_window(self):
         return {"rect": self._rect, "title": "Fake"} if self._rect else None
@@ -91,6 +95,29 @@ def test_target_gone_raises():
     g = Grounder(_FakeBridge(live, rect=[0, 0, 800, 600]), enabled=True)
     with pytest.raises(GroundingError):
         g.verify_element(_el("1", [0, 0, 10, 10], "确定"))
+
+
+def test_window_rect_prefers_live_source_over_pinned_target():
+    """窗口 rect 必须与 live 元素同源。
+
+    典型错配：弹出"打开"对话框后前台已切成对话框（live 元素来自对话框），
+    而 target_window() 还是主窗口 -> 对话框里的按钮全被判"落在活动窗口之外"。
+    live_window_rect() 存在时必须优先用它。
+    """
+    # 主窗口 rect 不含对话框按钮，但 live rect（对话框）含
+    b = _FakeBridge([_el("1", [200, 200, 10, 10], "打开(O)")],
+                    rect=[0, 0, 100, 100], live_rect=[150, 150, 300, 300])
+    g = Grounder(b, enabled=True)
+    assert g.verify_element(_el("1", [200, 200, 10, 10], "打开(O)")) is not None
+
+
+def test_window_rect_falls_back_to_target_window():
+    """拿不到 live rect 时回退到 target_window()（不因此放行）。"""
+    b = _FakeBridge([_el("1", [200, 200, 10, 10], "打开(O)")],
+                    rect=[0, 0, 100, 100], live_rect=None)
+    g = Grounder(b, enabled=True)
+    with pytest.raises(GroundingError):
+        g.verify_element(_el("1", [200, 200, 10, 10], "打开(O)"))
 
 
 def test_grounding_does_not_pollute_handle_table():
