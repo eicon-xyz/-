@@ -44,6 +44,19 @@ _LLM_STRIP_KEYS = ("annotated_image", "image_b64")
 # content 是 JSON 字符串，承载不了图片。模块级只读一次：settings 是启动期快照。
 _LLM_VISION_ENABLED = bool(getattr(settings, "LLM_VISION_ENABLED", False))
 
+# 执行前确定性 grounding（参考 mio-cua automation/grounding.py）。
+# 只作用于"按 element_id 打目标"的空间类工具：下发前重读 live UIA 树确认目标
+# 仍在、未被遮挡出活动窗口、不歧义。坐标类工具（coord）另走 hit-test。
+_GROUNDING_ENABLED = bool(getattr(settings, "GROUNDING_ENABLED", False))
+_GROUNDING_SPATIAL_TOOLS = frozenset({
+    "click", "double_click", "right_click", "set_range", "select_menu_path",
+})
+
+# 确定性恢复（参考 mio-cua agent/recover.py）。失败后把目标窗口拉回前台再原样
+# 重发一次，每动作最多 2 次；"重发无用"的错误码（歧义/许可缺失/句柄失效）
+# 不恢复，避免把步数预算烧在错误的路上。
+_RECOVERY_ENABLED = bool(getattr(settings, "RECOVERY_ENABLED", False))
+
 # P0.5-B1 投机批量动作（UFO² Algorithm 1 的 L5 翻译版）：子动作白名单与批量上限。
 # 白名单=低依赖、决策互不依赖的元素动作；观察（get_screen_info）、控制
 # （mark_step_done/failed、report_infeasible、ask_user）、环境级（launch_app、
@@ -2897,15 +2910,88 @@ class ExecutionAgent:
                 "error_code": "tool_exception",
             }
         result = self._normalize_tool_result(tool_name, result)
+        # ── 确定性恢复（默认关闭，见 config.RECOVERY_ENABLED）──
+        # 只补救"大概率是前台漂移"的失败；歧义/许可缺失等重发无用的一律不动。
+        if _RECOVERY_ENABLED:
+            result = self._maybe_recover(tool_name, tool_args or {}, result)
         self._record_evidence(tool_name, result)  # 0.7 证据账本
         return result
+
+    def _maybe_recover(self, tool_name: str, tool_args: dict, result: dict) -> dict:
+        """确定性恢复：聚焦目标窗口后原样重发一次。失败/不适用则原样返回。"""
+        if getattr(self, "_recovery", None) is None:
+            try:
+                from server.services.executor.recovery import Recovery
+
+                self._recovery = Recovery(
+                    dispatch=lambda n, a: self._dispatch_tool_inner(n, a),
+                    focus=self._recovery_focus,
+                    max_retries=2,
+                    enabled=True,
+                )
+            except Exception as exc:  # 恢复设施起不来不应影响主流程
+                logger.debug("recovery unavailable: %s", exc)
+                self._recovery = None
+                return result
+        try:
+            fixed = self._recovery.recover(tool_name, tool_args, result)
+        except Exception as exc:
+            logger.debug("recovery raised: %s", exc)
+            return result
+        if fixed is None:
+            return result
+        logger.info("recovered %s via deterministic retry", tool_name)
+        return self._normalize_tool_result(tool_name, fixed)
 
     def _dispatch_tool_inner(self, tool_name: str, tool_args: dict) -> dict:
         entry = _TOOL_HANDLERS.get(tool_name)
         if entry is None:
             return {"success": False, "error": f"Unknown tool: {tool_name}"}
+        # ── 执行前 grounding（确定性护栏；默认关闭，见 config.GROUNDING_ENABLED）──
+        # 动作下发前先确认目标还在 live 桌面上、没被遮挡出活动窗口、且不歧义。
+        # 拦下时给明确错误码：ambiguous 要求模型 replan 而不是重试。
+        if _GROUNDING_ENABLED and tool_name in _GROUNDING_SPATIAL_TOOLS:
+            verdict = self._grounding_precheck(tool_name, tool_args or {})
+            if verdict is not None:
+                return verdict
         fn, _mutating = entry
         return fn(self, tool_args or {})
+
+    def _grounding_precheck(self, tool_name: str, tool_args: dict) -> Optional[dict]:
+        """执行前 live 校验。通过返回 None；不通过返回 error dict。"""
+        eid = tool_args.get("element_id")
+        if not eid:
+            return None
+        bridge = getattr(self, "_uia", None)
+        if bridge is None:
+            return None  # UIA 未初始化 -> 不拦
+        cache = getattr(bridge, "_ui_cache", None) or {}
+        ref = cache.get(str(eid))
+        if ref is None:
+            return None  # 本步没观察过这个 id -> 无从校验，不拦
+        try:
+            from server.services.executor.grounding import Grounder, GroundingError
+
+            Grounder(bridge, enabled=True).verify_element(ref)
+        except GroundingError as ge:
+            logger.info("grounding blocked %s(%s): %s", tool_name, eid, ge)
+            return {"success": False, "error": str(ge), "error_code": ge.code}
+        except Exception as exc:  # 护栏自身出错绝不能拖垮执行
+            logger.debug("grounding precheck failed open: %s", exc)
+        return None
+
+    def _recovery_focus(self) -> None:
+        """把目标窗口拉回前台（确定性恢复的前置动作）。失败静默。"""
+        bridge = getattr(self, "_uia", None)
+        if bridge is None:
+            return
+        title = getattr(bridge, "_last_window_title", "") or ""
+        if not title:
+            return
+        try:
+            self._do_window_action("activate", title=title)
+        except Exception:
+            pass
 
     # ── Single-step execution ──
 

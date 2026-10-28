@@ -74,6 +74,21 @@ class Config:
         "LLM_VISION_ENABLED", "false"
     ).lower() in ("1", "true", "yes")
 
+    # 执行前确定性 grounding（参考 mio-cua automation/grounding.py）：动作下发
+    # 前重读 live UIA 树，确认目标仍在、未被遮挡到活动窗口外、且不歧义。
+    # 默认 false 便于与现状 A/B；读不到 live 桌面时降级放行，不会把 UIA 抖动
+    # 变成"每次点击都失败"。
+    GROUNDING_ENABLED: bool = os.getenv(
+        "GROUNDING_ENABLED", "false"
+    ).lower() in ("1", "true", "yes")
+
+    # 确定性恢复（参考 mio-cua agent/recover.py）：可恢复动作失败后把目标窗口
+    # 拉回前台再原样重发，每动作最多 2 次。歧义/许可缺失等"重发无用"的错误码
+    # 不在恢复范围内，避免把步数预算烧在错误的路上。
+    RECOVERY_ENABLED: bool = os.getenv(
+        "RECOVERY_ENABLED", "false"
+    ).lower() in ("1", "true", "yes")
+
     # 各供应商独立配置
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
     OPENAI_BASE_URL: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
