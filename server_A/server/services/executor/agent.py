@@ -39,6 +39,11 @@ MAX_TOOL_CALL_ROUNDS = getattr(settings, "MAX_TOOL_CALL_ROUNDS", None) or 50
 
 _LLM_STRIP_KEYS = ("annotated_image", "image_b64")
 
+# 多模态开关（config.LLM_VISION_ENABLED，默认 false）。开启后，工具返回的截图
+# 不再被丢弃，而是作为**独立 user 消息**的 image_url 送进 LLM —— tool 消息的
+# content 是 JSON 字符串，承载不了图片。模块级只读一次：settings 是启动期快照。
+_LLM_VISION_ENABLED = bool(getattr(settings, "LLM_VISION_ENABLED", False))
+
 # P0.5-B1 投机批量动作（UFO² Algorithm 1 的 L5 翻译版）：子动作白名单与批量上限。
 # 白名单=低依赖、决策互不依赖的元素动作；观察（get_screen_info）、控制
 # （mark_step_done/failed、report_infeasible、ask_user）、环境级（launch_app、
@@ -316,7 +321,12 @@ def _t_browser_press_key(ag, a):
 
 
 def _strip_for_llm(result: dict) -> dict:
-    """进 LLM messages 前剥离仅供前端渲染的图字段（deepseek-chat 是文本模型）。"""
+    """进 tool message 前剥离图字段。
+
+    tool 消息的 content 是 JSON 字符串，承载不了图片；给纯文本模型发这串
+    base64 还是每次数万 token 的纯噪声。开视觉时 annotated_image 已由调用方
+    提前 pop 出去改走 user 消息，这里只兜底 image_b64。
+    """
     if not isinstance(result, dict):
         return result
     if not any(k in result for k in _LLM_STRIP_KEYS):
@@ -2959,6 +2969,9 @@ class ExecutionAgent:
             pass  # Memory retrieval failure should not block execution
 
         messages = [{"role": "system", "content": system_content}]
+        # 开视觉时，当前生效的那条 user 图片消息（见下方循环）。只保留最近一张：
+        # 新图进来前把旧的降级成一句话，否则 50 轮下来上下文里堆 50 张图。
+        _last_vision_msg = None
         # Add a hint: if the step is just about launching an app, the LLM should
         # call launch_app then mark_step_done directly, not verify via get_screen_info
         if (
@@ -3107,10 +3120,17 @@ class ExecutionAgent:
                         on_screenshot(annotated)
                     except Exception:
                         pass
-            # R1：截图 base64 只供 B 端渲染（SSE），绝不进 LLM 上下文——
-            # deepseek-chat 是纯文本模型，这串 base64 是每次数万 token 的纯噪声。
+            # 截图 base64 两种去向：
+            # - 未开视觉：直接丢弃。tool message 的 content 是 JSON 字符串放不了图，
+            #   且给纯文本模型发这串 base64 是每次数万 token 的纯噪声（R1 原语义）。
+            # - 开视觉：照旧从 result 里取出（不进 tool message），改放到下一条
+            #   独立 user 消息的 image_url —— 这是 OpenAI 兼容 API 唯一稳妥的
+            #   多模态入口。SSE 给 B 端渲染的链路不受影响（上面已回调过）。
+            vision_image = None
             if isinstance(result, dict):
-                result.pop("annotated_image", None)
+                shot = result.pop("annotated_image", None)
+                if _LLM_VISION_ENABLED and isinstance(shot, str) and shot:
+                    vision_image = shot
 
             # 终止判定：dispatch 产出的 Termination 是唯一出口（曾为 4 个魔法键分支）
             term = result.get(TERM_KEY) if isinstance(result, dict) else None
@@ -3138,6 +3158,20 @@ class ExecutionAgent:
                     "content": json.dumps(_strip_for_llm(result), ensure_ascii=False),
                 }
             )
+            if vision_image is not None:
+                if _last_vision_msg is not None:
+                    _last_vision_msg["content"] = "（上一张截图已省略）"
+                _last_vision_msg = {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "这是刚才那次工具调用后的屏幕截图，据此判断当前界面状态，然后继续调用工具。",
+                        },
+                        {"type": "image_url", "image_url": {"url": vision_image}},
+                    ],
+                }
+                messages.append(_last_vision_msg)
 
         # Exhausted all rounds
         logger.warning(

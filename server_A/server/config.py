@@ -64,6 +64,16 @@ class Config:
     LLM_MODEL: str = os.getenv("LLM_MODEL", "qwen-vl-max")
     LLM_TIMEOUT: int = int(os.getenv("LLM_TIMEOUT", "120"))
 
+    # 执行链是否把截图喂给 LLM（多模态）。默认关 —— 只有确认当前 provider/model
+    # 支持图像输入才能打开：给纯文本模型发 image_url 会直接 400，且每张图
+    # 数百 token，会显著拖慢工具调用循环。
+    # 打开后行为：get_screen_info 等返回的 annotated_image 不再被丢弃，
+    # 而是作为**独立 user 消息**的 image_url 送进 LLM（tool 消息的 content
+    # 是 JSON 字符串，放不了图片）。
+    LLM_VISION_ENABLED: bool = os.getenv(
+        "LLM_VISION_ENABLED", "false"
+    ).lower() in ("1", "true", "yes")
+
     # 各供应商独立配置
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
     OPENAI_BASE_URL: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")

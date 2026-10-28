@@ -155,6 +155,77 @@ def test_r1_annotated_image_never_enters_llm_messages(monkeypatch):
         assert "BIGBLOB" not in snapshot_msgs
 
 
+def test_vision_on_sends_screenshot_as_user_message(monkeypatch):
+    """开 LLM_VISION_ENABLED：截图改走独立 user 消息的 image_url。
+
+    tool message 仍然是纯文本 JSON（图片放不进去），SSE 给 B 端渲染不受影响。
+    """
+    import copy
+
+    a = tp._make_agent_with_fake_bridge(tp._click_ok_bridge())
+    seq = [
+        ("get_screen_info", {}),
+        ("mark_step_done", {"reason": "r", "evidence": "窗口标题含'无标题 - 记事本'"}),
+    ]
+    idx = [0]
+    captured = []
+
+    def fake_llm(msgs):
+        captured.append(copy.deepcopy(list(msgs)))
+        i = min(idx[0], len(seq) - 1)
+        idx[0] += 1
+        name, args = seq[i]
+        return json.dumps({"__tool_call__": True, "name": name, "arguments": args}), None
+
+    monkeypatch.setattr(a, "_call_llm_with_tools", fake_llm)
+    monkeypatch.setattr(agent_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(a, "clear_element_map", lambda: None)
+    monkeypatch.setattr(agent_mod, "_LLM_VISION_ENABLED", True)
+
+    def _no_mem():
+        raise RuntimeError
+
+    monkeypatch.setattr(agent_mod, "get_retriever", _no_mem)
+    monkeypatch.setattr(
+        a, "_do_get_screen_info",
+        lambda: {
+            "success": True, "elements": [], "element_count": 0,
+            "annotated_image": "data:image/jpeg;base64,BIGBLOB",
+            "action_summary": "obs",
+        },
+    )
+    shots = []
+    result = a.execute_step(
+        tp._step(), goal="g", previous_steps=[], on_screenshot=shots.append,
+    )
+    assert result.status == "done"
+    assert shots == ["data:image/jpeg;base64,BIGBLOB"]  # B 端链路不变
+
+    def _has_image_url(msgs):
+        for m in msgs:
+            content = m.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if (
+                    isinstance(part, dict)
+                    and part.get("type") == "image_url"
+                    and "BIGBLOB" in part.get("image_url", {}).get("url", "")
+                ):
+                    return True
+        return False
+
+    assert len(captured) >= 2
+    assert any(_has_image_url(msgs) for msgs in captured[1:]), (
+        "开启视觉后，截图应作为 user 消息的 image_url 进入 LLM 上下文"
+    )
+    # tool message 仍然不得携带 base64
+    for msgs in captured[1:]:
+        for m in msgs:
+            if m.get("role") == "tool":
+                assert "BIGBLOB" not in (m.get("content") or "")
+
+
 # ── engine 集成：JSONL 落盘与故障免疫 ───────────────────────────────────
 
 
