@@ -113,6 +113,39 @@ _INPUT_MODE_HINT = {
 }
 
 
+def _process_name_from_pid(pid: int) -> Optional[str]:
+    """pid -> 进程名（如 ``notepad.exe``）。ctypes 实现，无 psutil 依赖。
+
+    拿不到返回 None —— 调用方应把它当"无从判断"而不是"没有进程"。
+    """
+    if not pid or platform.system() != "Windows":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+        )
+        if not handle:
+            return None
+        try:
+            size = wintypes.DWORD(512)
+            buf = ctypes.create_unicode_buffer(size.value)
+            ok = ctypes.windll.kernel32.QueryFullProcessImageNameW(
+                handle, 0, buf, ctypes.byref(size)
+            )
+            if not ok:
+                return None
+            path = buf.value or ""
+            return path.rsplit("\\", 1)[-1] or None
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
 def _control_bbox(control) -> Optional[List[int]]:
     try:
         rect = control.BoundingRectangle
@@ -449,6 +482,29 @@ class UIABridge:
             return list(_control_bbox(fg))
         except Exception:
             return None
+
+    def live_process_name(self) -> Optional[str]:
+        """当前 live 观察根窗口所属进程名（如 ``notepad.exe``）。
+
+        与 ``live_window_rect`` 同源（同一个前台控件 → ProcessId → 进程名），
+        只读。用途：恢复前的目标上下文不变量——窗口标题会骗人（浏览器换
+        个标签标题就变、多窗口同标题），进程名稳定得多。mio-cua
+        ``_check_context`` 同思路：focus 后用**进程**而不是标题验证目标
+        窗口没漂。拿不到返回 None，调用方按"无从判断"处理。
+        """
+        if not self._available:
+            return None
+        try:
+            fg = self._target_control() or self._auto.GetForegroundControl()
+        except Exception:
+            return None
+        if fg is None:
+            return None
+        try:
+            pid = int(getattr(fg, "ProcessId", 0) or 0)
+        except Exception:
+            return None
+        return _process_name_from_pid(pid)
 
     def pin_target(self, wid: str) -> Optional[dict]:
         """把观察目标钉到指定窗口 id。

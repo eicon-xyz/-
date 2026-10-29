@@ -71,10 +71,7 @@ mio-cua 在文本匹配不到时 `pool = candidates`（取几何最近元素）�
 
 ## 6. 待实施（未做）
 
-1. `diff.py`：真 diff（对齐 `mio_cua/agent/diff.py`，scene 优先、能检出读数变化），替代现有 `state_changed`。
-2. hints：`no_change>=2`（屏幕没变别重复）、`repeat>=6` stuck、`_confirm_hint`（type 后未按 Enter 不许 success）。
-3. 目标上下文不变量：`_check_context`，focus 后用**进程名**验证（当前只用标题，浏览器场景会误判）。
-4. 感知质量门：`assess_quality`，元素过少时提示 scroll/search 而非盲点。
+1. 感知质量门：`assess_quality`，元素过少时提示 scroll/search 而非盲点。
 
 ## 7. 待决议
 
@@ -82,3 +79,18 @@ mio-cua 在文本匹配不到时 `pool = candidates`（取几何最近元素）�
 - R2：`Grounder` 是否要在 `type_text` 上也做（当前只覆盖 click/double_click/right_click/set_range/select_menu_path）
 - R3：护栏默认是否改为开启（当前默认 false，需先有 after 数据支撑）
 - R4：S2（InputChannel 四档抽象）与本重构的先后 —— 通道抽象未定，许可门落点会返工
+
+## 8. 第二批（2026-10-29）：diff 接线 + hints + 进程名上下文
+
+mio-cua loop 层三件确定性护栏落地，全部走独立开关（默认 false，可 A/B）。
+
+| 项 | 文件 | 内容 |
+|---|---|---|
+| 观察差分接线 | `executor/diff.py` + `agent.py` | diff 归一化：同时吃 UIElement 对象与 get_screen_info 投影 dict（`type/name/bbox`）；`_LoopDetector.record_observation` 计算相邻观察 diff，开关 `DIFF_ENABLED` |
+| no_change 卡死提示 | `agent.py` + `eval_telemetry.py` | `no_change >= 2`（mio-cua 口径）→ nudge 强制换路；变化摘要（`summarize`）回灌进 nudge 与 `get_screen_info` 结果的 `diff_since_last` 字段；遥测新增 `loop_events.no_change` |
+| 未确认编辑闸门 | `agent.py` | mio-cua `_unconfirmed_edit`：最后一次 type_text/paste_text 之后没有任何提交动作（press_key/click/菜单/…）→ 拒收 `mark_step_done`（error_code `done_unconfirmed_edit`，计入 `gates.done_refused`）；第二次调用放行防死锁；开关 `EDIT_CONFIRM_ENABLED` |
+| 进程名上下文不变量 | `uia_bridge.py` + `recovery.py` + `agent.py` | `live_process_name()`（前台控件 → PID → `QueryFullProcessImageNameW`，无 psutil 依赖，与 `live_window_rect` 同源）；`dispatch_tool` 在 `_RECOVERY_ENABLED` 时记动作下发时的前台进程锚点；`Recovery` 新增 `verify_context`，focus 后进程不一致 → 跳过重发（`recovery_skipped=context_mismatch` + hint），拿不到进程名 fail-open |
+
+验证（开关全 false 环境）：`test_executor_guardrails / test_eval_telemetry / test_agent_loop / test_agent_dispatch` 90 passed；改动文件 ruff 无新增告警；py_compile 通过。**未跑 e2e**（用户规定 e2e 须经批准）。
+
+注意：副本 `server_A/server/.env` 存在且 `LLM_VISION_ENABLED=true`，会污染 pytest（R1 断言失败属环境非代码）——跑测试须以环境变量显式置 false（load_dotenv 不覆盖已有 env）。

@@ -50,12 +50,18 @@ class Recovery:
         max_retries: int = 2,
         wait_s: float = 0.5,
         enabled: bool = False,
+        verify_context: Optional[Callable[[], bool]] = None,
     ):
         self.dispatch = dispatch
         self.focus = focus
         self.max_retries = max_retries
         self.wait_s = wait_s
         self.enabled = enabled
+        # 上下文不变量（mio-cua _check_context）：focus 之后、重发之前，
+        # 验证目标上下文没漂（用**进程名**，标题会骗人）。返回 False =
+        # 目标已换，原样重发等于把动作打到别的应用里，跳过恢复。
+        # 拿不到信息时应返回 True（fail-open，恢复本来就是尽力而为）。
+        self.verify_context = verify_context
         self._retries: Dict[str, int] = {}
 
     @staticmethod
@@ -93,6 +99,26 @@ class Recovery:
                 pass
         if self.wait_s:
             time.sleep(self.wait_s)
+        # focus 之后目标上下文可能已经漂了（动作失败的原因可能正是窗口被
+        # 切走）。先验证再重发；不等上下文时原样重发（fail-open）。
+        if self.verify_context is not None:
+            try:
+                ctx_ok = self.verify_context()
+            except Exception:
+                ctx_ok = True
+            if not ctx_ok:
+                skipped = dict(result)
+                skipped["recovery_skipped"] = "context_mismatch"
+                skipped["hint"] = (
+                    "已跳过确定性重发：focus 之后目标上下文已变化"
+                    "（前台进程与动作下发时不一致），原样重发会把动作打到别的"
+                    "应用里。请 get_screen_info 重新观察后再决策。"
+                )
+                if skipped.get("error"):
+                    skipped["error"] = (
+                        str(skipped["error"]) + "; recovery skipped: context mismatch"
+                    )
+                return skipped
 
         try:
             retry = self.dispatch(tool_name, dict(tool_args or {}))

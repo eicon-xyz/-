@@ -22,6 +22,7 @@ from server.config import settings
 from server.models.schemas import ExecutedStep, UIElement
 from server.services import eval_telemetry as et
 from server.services.browser.controller import BrowserController
+from server.services.executor.diff import compute_diff, has_changes, summarize
 from server.services.executor.safety import check_step
 from server.services.llm.providers import extract_json_object
 from server.services.omniparser_client import (
@@ -56,6 +57,14 @@ _GROUNDING_SPATIAL_TOOLS = frozenset({
 # 重发一次，每动作最多 2 次；"重发无用"的错误码（歧义/许可缺失/句柄失效）
 # 不恢复，避免把步数预算烧在错误的路上。
 _RECOVERY_ENABLED = bool(getattr(settings, "RECOVERY_ENABLED", False))
+
+# 观察差分（参考 mio-cua agent/diff.py）。相邻两次观察做元素级 diff：
+# 连续 N 次 diff 为空 = 动作没产生可见效果，应提示换路而不是继续重复。
+_DIFF_ENABLED = bool(getattr(settings, "DIFF_ENABLED", False))
+
+# 未确认编辑闸门（mio-cua _unconfirmed_edit）：最后一次输入之后没有提交动作
+# （Enter / 点确定 / 菜单）时不许 mark_step_done。
+_EDIT_CONFIRM_ENABLED = bool(getattr(settings, "EDIT_CONFIRM_ENABLED", False))
 
 # P0.5-B1 投机批量动作（UFO² Algorithm 1 的 L5 翻译版）：子动作白名单与批量上限。
 # 白名单=低依赖、决策互不依赖的元素动作；观察（get_screen_info）、控制
@@ -1070,6 +1079,7 @@ class _LoopDetector:
     REPEAT_L3 = 12         # 12 次：熔断级 nudge
     STAGNATION_OBS = 5     # 观测指纹连续 N 次不变 = 界面停滞
     FAIL_STREAK = 3        # 连续 N 次工具失败（OpenHands 3×Error 规则）
+    NO_CHANGE_OBS = 2      # 元素级 diff 连续 N 次为空 = 动作无可见效果（mio-cua）
 
     def __init__(self, events: Optional[dict] = None) -> None:
         from collections import deque
@@ -1078,6 +1088,11 @@ class _LoopDetector:
         self._last_fp: Optional[str] = None
         self._same_obs = 0
         self._fail_streak = 0
+        # 观察差分（_DIFF_ENABLED）：元素级 diff。指纹只回答"变没变"，
+        # diff 回答"变了什么"，且阈值更低（2 次就提示换路）。
+        self._no_change = 0
+        self._last_obs: Optional[list] = None
+        self._diff_note: str = ""
         # T1 遥测：阈值越界事件计数（可注入步遥测的 loop_events 字典，就地累加）
         self.events = (
             events
@@ -1088,9 +1103,11 @@ class _LoopDetector:
                 "repeat12": 0,
                 "stagnation": 0,
                 "replan": 0,
+                "no_change": 0,
             }
         )
         self._repeat_flag = 0  # 上次越过的最高重复档（1/2/3），回落清零
+        self._nochange_flag = False
 
     @staticmethod
     def action_key(tool: str, args: dict) -> str:
@@ -1134,6 +1151,34 @@ class _LoopDetector:
         else:
             self._same_obs = 0
         self._last_fp = fp
+        # 元素级 diff（_DIFF_ENABLED）。指纹与 diff 的分工：指纹管停滞
+        # （整屏一个字没动），diff 管"上次动作有没有可见效果"并能给出
+        # 变化摘要；首帧不计数（没有可比对象）。
+        if not _DIFF_ENABLED:
+            return
+        if self._last_obs is None:
+            self._last_obs = list(elements or [])
+            self._diff_note = ""
+            return
+        try:
+            d = compute_diff(self._last_obs, list(elements or []))
+        except Exception:
+            logger.debug("observation diff failed", exc_info=True)
+            self._last_obs = list(elements or [])
+            return
+        self._last_obs = list(elements or [])
+        if has_changes(d):
+            self._no_change = 0
+            self._diff_note = summarize(d)
+        else:
+            self._no_change += 1
+            self._diff_note = ""
+
+    def no_change_streak(self) -> int:
+        return self._no_change if _DIFF_ENABLED else 0
+
+    def last_diff_note(self) -> str:
+        return self._diff_note if _DIFF_ENABLED else ""
 
     def repeat_count(self) -> int:
         """最近一次动作在滑窗内连续出现的次数（从尾部数）。"""
@@ -1188,6 +1233,22 @@ class _LoopDetector:
                 f"界面观测指纹已连续 {self._same_obs + 1} 次观察完全相同——环境停滞。"
                 "反复观察不会改变画面，执行一个完全不同的动作或承认步骤失败。"
             )
+        # 元素级 diff：连续 no_change >= 2 = 动作没产生任何可见效果（mio-cua
+        # 口径）。与上面的指纹停滞互补：这里阈值更低，且明确指向"换路"。
+        if _DIFF_ENABLED:
+            nc = self._no_change >= self.NO_CHANGE_OBS
+            if nc and not self._nochange_flag:
+                self.events["no_change"] = self.events.get("no_change", 0) + 1
+            self._nochange_flag = nc
+            if nc:
+                parts.append(
+                    f"⚠️ 最近 {self._no_change} 次观察之间界面没有任何元素级变化"
+                    "（added/removed/text_changed 均为空）：刚才的动作没有产生"
+                    "可见效果。不要原样重复——换控件、换交互方式（press_key/"
+                    "select_menu_path/scroll），或 mark_step_failed 说明已尝试过什么。"
+                )
+            elif self._diff_note:
+                parts.append(f"上次观察相对前一次的变化：{self._diff_note}")
         replan = self._fail_streak >= self.FAIL_STREAK
         if replan and not getattr(self, "_replan_flag", False):
             self.events["replan"] = self.events.get("replan", 0) + 1
@@ -1337,6 +1398,57 @@ class ExecutionAgent:
         name for name, (_fn, mut) in _TOOL_HANDLERS.items() if mut
     )
 
+    # 未确认编辑闸门（mio-cua _unconfirmed_edit）的工具分类：
+    # _EDIT_TOOLS 是"改了 value 但未必提交"的输入类；之后出现过任何一个
+    # _CONFIRM_TOOLS 动作（Enter/点击/菜单/换窗/导航）即视为已提交或
+    # 已经离开输入上下文，闸门不再拦。
+    _EDIT_TOOLS = frozenset({"type_text", "paste_text"})
+    _CONFIRM_TOOLS = frozenset(
+        {
+            "press_key",
+            "click",
+            "double_click",
+            "right_click",
+            "select_menu_path",
+            "set_range",
+            "scroll",
+            "window_action",
+            "launch_app",
+            "browser_navigate",
+        }
+    )
+
+    def _gate_unconfirmed_edit(self) -> Optional[dict]:
+        """最后一次输入之后没有任何提交类动作 → 拒收 mark_step_done。
+
+        返回 None=放行；返回 dict=拒收（带 hint）。证据账本只记成功动作，
+        所以这里看到的是"本步确实输入成功过、且之后没有交互动作"。
+        """
+        ev = getattr(self, "_action_evidence", [])
+        last_edit = -1
+        for i, e in enumerate(ev):
+            if e["tool"] in self._EDIT_TOOLS:
+                last_edit = i
+        if last_edit < 0:
+            return None
+        for e in ev[last_edit + 1 :]:
+            if e["tool"] in self._CONFIRM_TOOLS:
+                return None
+        target = ev[last_edit].get("target") or "输入框"
+        return {
+            "ok": False,
+            "success": False,
+            "error_code": "done_unconfirmed_edit",
+            "error": "mark_step_done 被拦下：最后一次输入之后没有任何提交动作。",
+            "hint": (
+                f"本步刚向「{target}」输入过文本，但之后没有按 Enter/点确定/保存——"
+                "控件 value 变化不等于任务完成，输入可能尚未提交。先做提交动作"
+                "（press_key enter / 点击确定或保存按钮），再观察确认结果；"
+                "若确属无需提交的场景（如搜索框边输边出结果），重新调用"
+                "mark_step_done 并在 evidence 里说明，第二次调用放行。"
+            ),
+        }
+
     def _reset_step_ledger(self) -> None:
         self._action_evidence: list[dict] = []
         self._observation_count = 0
@@ -1392,6 +1504,13 @@ class ExecutionAgent:
         self._done_attempts = getattr(self, "_done_attempts", 0) + 1
         if self._done_attempts >= 2:
             return None
+        # 未确认编辑闸门（mio-cua _unconfirmed_edit）：编辑 ≠ 提交。
+        # 只改控件 value 不算完成，多数输入要 Enter/确定/保存才落账。
+        # 放在证据检查之前：即使 state_changed=true，输入没提交也是"看起来完成"。
+        if _EDIT_CONFIRM_ENABLED:
+            unconfirmed = self._gate_unconfirmed_edit()
+            if unconfirmed is not None:
+                return unconfirmed
         strong = self._strong_evidence()
         if strong is not None and (
             strong.get("state_changed") or strong.get("verified")
@@ -2900,6 +3019,11 @@ class ExecutionAgent:
 
     def dispatch_tool(self, tool_name: str, tool_args: dict) -> dict:
         """Execute a tool call. 0.6：所有出口统一 {ok, error_code, message, hint} 契约。"""
+        if _RECOVERY_ENABLED:
+            # 动作下发时的前台进程锚点：恢复 focus 之后必须还是同一进程。
+            # 用进程名而不是窗口标题——标题会骗人（浏览器换标签即变、
+            # 多窗口同标题），进程名稳定（mio-cua _check_context 同思路）。
+            self._action_process = self._live_process_name()
         try:
             result = self._dispatch_tool_inner(tool_name, tool_args or {})
         except Exception as exc:
@@ -2928,6 +3052,7 @@ class ExecutionAgent:
                     focus=self._recovery_focus,
                     max_retries=2,
                     enabled=True,
+                    verify_context=self._verify_action_process,
                 )
             except Exception as exc:  # 恢复设施起不来不应影响主流程
                 logger.debug("recovery unavailable: %s", exc)
@@ -2940,6 +3065,9 @@ class ExecutionAgent:
             return result
         if fixed is None:
             return result
+        if fixed.get("recovery_skipped") == "context_mismatch":
+            logger.info("recovery skipped: target context changed after focus")
+            return self._normalize_tool_result(tool_name, fixed)
         logger.info("recovered %s via deterministic retry", tool_name)
         return self._normalize_tool_result(tool_name, fixed)
 
@@ -2992,6 +3120,34 @@ class ExecutionAgent:
             self._do_window_action("activate", title=title)
         except Exception:
             pass
+
+    def _live_process_name(self) -> Optional[str]:
+        """当前 live 观察根窗口的进程名；桥未初始化/拿不到返回 None。"""
+        bridge = getattr(self, "_uia", None)
+        if bridge is None:
+            return None
+        getter = getattr(bridge, "live_process_name", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter()
+        except Exception:
+            return None
+
+    def _verify_action_process(self) -> bool:
+        """恢复重发前的目标上下文不变量（进程名口径）。
+
+        锚点是 ``dispatch_tool`` 下发时记下的 ``_action_process``。任一侧
+        拿不到进程名都返回 True（fail-open）——恢复本来就是尽力而为，
+        上下文信息缺失不构成拦下重发的理由。
+        """
+        expected = getattr(self, "_action_process", None)
+        if expected is None:
+            return True
+        current = self._live_process_name()
+        if current is None:
+            return True
+        return current == expected
 
     # ── Single-step execution ──
 
@@ -3175,6 +3331,18 @@ class ExecutionAgent:
             )
             if tool_name == "get_screen_info" and isinstance(result, dict):
                 loop_detector.record_observation(result.get("elements"))
+                # 元素级 diff 摘要回灌：让模型知道"这一步到底改变了什么"
+                # （_DIFF_ENABLED，默认关）。无变化时的那行话同样重要——
+                # 它在告诉模型"你上一个动作没有任何可见效果"。
+                if _DIFF_ENABLED:
+                    note = loop_detector.last_diff_note()
+                    if note:
+                        result["diff_since_last"] = note
+                    elif loop_detector.no_change_streak() >= 1:
+                        result["diff_since_last"] = (
+                            "与上一次观察相比界面无任何元素级变化"
+                            "（上一个动作可能未生效）"
+                        )
             duration_ms = int((time.perf_counter() - t0) * 1000)
             # T1 遥测：本次工具调用记入步遥测
             et.tally_tool(self._step_tel, tool_name, result, duration_ms)

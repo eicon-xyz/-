@@ -72,6 +72,7 @@ def new_step_telemetry() -> dict:
             "repeat12": 0,
             "stagnation": 0,
             "replan": 0,
+            "no_change": 0,
         },
         "not_actionable": 0,
         "snapshots": {"count": 0, "latency_ms": [], "nodes": 0},
@@ -96,7 +97,7 @@ def tally_tool(tel: Optional[dict], tool: str, result: dict, duration_ms: int = 
                 tel["expect"]["hit"] += 1
     gates = tel["gates"]
     code = result.get("error_code")
-    if code == "done_without_evidence":
+    if code == "done_without_evidence" or code == "done_unconfirmed_edit":
         gates["done_refused"] += 1
     elif code == "giveup_refused_retry":
         gates["failed_refused"] += 1

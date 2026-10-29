@@ -89,6 +89,26 @@ class Config:
         "RECOVERY_ENABLED", "false"
     ).lower() in ("1", "true", "yes")
 
+    # 观察差分（参考 mio-cua agent/diff.py）：相邻两次观察做元素级 diff，
+    # 回答"刚才那个动作到底有没有让屏幕变化"。现有停滞检测用的是整屏指纹，
+    # 只能回答"变没变"且阈值是 5 次；diff 阈值 2 次就能提示换路，并且能把
+    # "变了什么"回灌给模型。默认 false 便于与现状 A/B。
+    DIFF_ENABLED: bool = os.getenv("DIFF_ENABLED", "false").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+    # 未确认编辑闸门（参考 mio-cua 的 _unconfirmed_edit）：最后一次
+    # type_text/paste_text 之后没有任何"提交"动作（Enter / 点确定 / 菜单）时，
+    # 拒收 mark_step_done —— 只改了控件 value 不等于任务完成。
+    # 第二次调用放行（沿用 done gate 的防死锁规则）。默认 false 便于 A/B。
+    EDIT_CONFIRM_ENABLED: bool = os.getenv("EDIT_CONFIRM_ENABLED", "false").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
     # 各供应商独立配置
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
     OPENAI_BASE_URL: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")

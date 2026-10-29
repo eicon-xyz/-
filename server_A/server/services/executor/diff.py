@@ -23,9 +23,16 @@ docstring 里 —— 那里的 ``observation_changed`` 只是"新观察里有元
 """
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence
+from typing import Any, List, Optional, Sequence
 
-__all__ = ["TOL_PX", "Change", "ObservationDiff", "compute_diff", "has_changes", "summarize"]
+__all__ = [
+    "TOL_PX",
+    "Change",
+    "ObservationDiff",
+    "compute_diff",
+    "has_changes",
+    "summarize",
+]
 
 # bbox 中心距离容差（像素）：同元素在两帧之间允许的小幅漂移
 TOL_PX: int = 5
@@ -45,19 +52,56 @@ class ObservationDiff:
     changes: List[Change] = field(default_factory=list)
 
 
-def _key(e) -> tuple:
-    return (getattr(e, "element_type", "") or "", getattr(e, "text", "") or "")
+@dataclass(frozen=True)
+class _Item:
+    """归一化后的元素。
+
+    agent 侧两条观察来源口径不同：``UIABridge`` 交出来的是 ``UIElement``
+    对象（``element_type`` / ``text`` / ``bbox``），而 ``get_screen_info``
+    回给 LLM 的投影是 dict（``type`` / ``name`` / ``bbox``）。差分要同时吃
+    这两种 —— 否则"接到主循环"就必须在调用侧写一遍转换，两处口径迟早走偏。
+    """
+
+    eid: Optional[str]
+    role: str
+    text: str
+    bbox: Optional[tuple]
 
 
-def _role(e) -> str:
-    return getattr(e, "element_type", "") or ""
+def _as_item(e: Any) -> _Item:
+    if isinstance(e, dict):
+        role = e.get("type") or e.get("element_type") or ""
+        text = e.get("name") or e.get("content") or e.get("text") or ""
+        eid = e.get("id") or e.get("element_id")
+        bbox = e.get("bbox")
+    else:
+        role = getattr(e, "element_type", "") or ""
+        text = getattr(e, "text", "") or ""
+        eid = getattr(e, "element_id", None)
+        bbox = getattr(e, "bbox", None)
+    try:
+        bbox = (
+            tuple(float(v) for v in bbox[:4])
+            if bbox is not None and len(bbox) >= 4
+            else None
+        )
+    except Exception:
+        bbox = None
+    return _Item(eid=eid, role=str(role or ""), text=str(text or ""), bbox=bbox)
+
+
+def _key(e: _Item) -> tuple:
+    return (e.role, e.text)
+
+
+def _role(e: _Item) -> str:
+    return e.role
 
 
 def _center(bbox) -> tuple:
-    try:
-        left, top, width, height = bbox[0], bbox[1], bbox[2], bbox[3]
-    except Exception:
+    if not bbox:
         return (0.0, 0.0)
+    left, top, width, height = bbox[0], bbox[1], bbox[2], bbox[3]
     return (left + width / 2.0, top + height / 2.0)
 
 
@@ -67,8 +111,8 @@ def _nearby(a, b, tol: int = TOL_PX) -> bool:
     return abs(ax - bx) <= tol and abs(ay - by) <= tol
 
 
-def _label(e) -> str:
-    return (getattr(e, "text", "") or "").strip() or _role(e) or "unknown"
+def _label(e: _Item) -> str:
+    return (e.text or "").strip() or e.role or "unknown"
 
 
 def compute_diff(prev, current) -> ObservationDiff:
@@ -76,8 +120,8 @@ def compute_diff(prev, current) -> ObservationDiff:
     if prev is None or current is None:
         return ObservationDiff(prev=prev, current=current, changes=[])
 
-    prev_elements = list(prev)
-    curr_elements = list(current)
+    prev_elements = [_as_item(e) for e in prev]
+    curr_elements = [_as_item(e) for e in current]
     changes: List[Change] = []
     matched_prev = set()
     consumed_cur = set()
@@ -99,22 +143,21 @@ def compute_diff(prev, current) -> ObservationDiff:
         for pi, p in enumerate(prev_elements):
             if pi in matched_prev:
                 continue
-            pt = getattr(p, "text", "") or ""
-            et = getattr(e, "text", "") or ""
-            if _role(p) == _role(e) and _nearby(p.bbox, e.bbox) and pt != et:
+            if _role(p) == _role(e) and _nearby(p.bbox, e.bbox) and p.text != e.text:
                 matched_prev.add(pi)
                 consumed_cur.add(ci)
-                changes.append(Change("text_changed", getattr(e, "element_id", None),
-                                      f"{_label(p)} -> {_label(e)}"))
+                changes.append(
+                    Change("text_changed", e.eid, f"{_label(p)} -> {_label(e)}")
+                )
                 break
 
     # 3) 新增 / 消失
     for ci, e in enumerate(curr_elements):
         if ci not in consumed_cur:
-            changes.append(Change("added", getattr(e, "element_id", None), _label(e)))
+            changes.append(Change("added", e.eid, _label(e)))
     for pi, p in enumerate(prev_elements):
         if pi not in matched_prev:
-            changes.append(Change("removed", getattr(p, "element_id", None), _label(p)))
+            changes.append(Change("removed", p.eid, _label(p)))
 
     return ObservationDiff(prev=prev, current=current, changes=changes)
 

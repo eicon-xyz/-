@@ -275,3 +275,272 @@ def test_summarize_is_empty_when_nothing_changed():
 def test_summarize_describes_changes():
     d = compute_diff([], [_el("1", [0, 0, 10, 10], "保存")])
     assert "added" in summarize(d) and "保存" in summarize(d)
+
+
+# ── 观察差分：投影 dict 口径（get_screen_info 给 LLM 的格式） ────────────
+
+
+def _proj(eid, bbox, name="", etype="button"):
+    return {"id": eid, "bbox": list(bbox), "name": name, "type": etype}
+
+
+def test_diff_accepts_projection_dicts():
+    """投影 dict（type/name/bbox）与 UIElement 两种输入必须同口径。"""
+    prev = [_proj("1", [0, 0, 10, 10], "A")]
+    curr = [prev[0], _proj("2", [50, 50, 10, 10], "保存")]
+    d = compute_diff(prev, curr)
+    assert [(c.kind, c.element_id) for c in d.changes] == [("added", "2")]
+
+
+def test_diff_mixes_projection_and_element_inputs():
+    d = compute_diff([_el("1", [0, 0, 10, 10], "0", etype="text")],
+                     [_proj("u1", [0, 0, 10, 10], "7", etype="text")])
+    assert [c.kind for c in d.changes] == ["text_changed"]
+
+
+def test_diff_tolerates_missing_bbox():
+    """投影里 bbox 缺失（感知兜底路径）不炸、不误报。"""
+    d = compute_diff([{"id": "1", "name": "A", "type": "button"}],
+                     [{"id": "1", "name": "A", "type": "button"}])
+    assert d.changes == []
+
+
+# ── no_change 卡死判定（_LoopDetector + DIFF_ENABLED） ──────────────────
+
+
+class _Det:
+    """构造开了 DIFF 的检测器，绕开 settings 启动期快照。"""
+
+    def __init__(self, monkeypatch):
+        from server.services.executor import agent as agent_mod
+
+        monkeypatch.setattr(agent_mod, "_DIFF_ENABLED", True)
+        self.mod = agent_mod
+        self.det = agent_mod._LoopDetector()
+
+
+def test_no_change_counts_consecutive_empty_diffs(monkeypatch):
+    t = _Det(monkeypatch)
+    obs = [_proj("1", [0, 0, 10, 10], "A")]
+    t.det.record_observation(obs)  # 首帧：不计数
+    assert t.det.no_change_streak() == 0
+    t.det.record_observation(list(obs))
+    assert t.det.no_change_streak() == 1
+    t.det.record_observation(list(obs))
+    assert t.det.no_change_streak() == 2
+    assert "没有任何元素级变化" in t.det.build_nudge()
+    assert t.det.events["no_change"] == 1  # 越界只记一次，不重复计数
+
+
+def test_change_resets_no_change_and_gives_note(monkeypatch):
+    t = _Det(monkeypatch)
+    t.det.record_observation([_proj("1", [0, 0, 10, 10], "A")])
+    t.det.record_observation([_proj("1", [0, 0, 10, 10], "A")])
+    assert t.det.no_change_streak() == 1
+    t.det.record_observation(
+        [_proj("1", [0, 0, 10, 10], "A"), _proj("2", [60, 60, 10, 10], "弹窗")]
+    )
+    assert t.det.no_change_streak() == 0
+    assert "弹窗" in t.det.last_diff_note()
+    assert "变化" in t.det.build_nudge()
+
+
+def test_diff_disabled_is_inert(monkeypatch):
+    from server.services.executor import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "_DIFF_ENABLED", False)
+    det = agent_mod._LoopDetector()
+    obs = [_proj("1", [0, 0, 10, 10], "A")]
+    det.record_observation(obs)
+    det.record_observation(list(obs))
+    det.record_observation(list(obs))
+    assert det.no_change_streak() == 0
+    assert det.last_diff_note() == ""
+    assert "没有任何元素级变化" not in det.build_nudge()
+
+
+def test_diff_failure_is_swallowed(monkeypatch):
+    """compute_diff 抛异常（脏投影/脏对象）不能拖垮指纹停滞检测。"""
+    t = _Det(monkeypatch)
+
+    def boom(prev, cur):
+        raise RuntimeError("dirty projection")
+
+    monkeypatch.setattr(t.mod, "compute_diff", boom)
+    t.det.record_observation([_proj("1", [0, 0, 10, 10], "A")])
+    t.det.record_observation([_proj("2", [60, 60, 10, 10], "弹窗")])
+    # 指纹路径正常推进（obs 变了 → same_obs 归零），diff 异常被吞
+    assert t.det._same_obs == 0
+    assert t.det.last_diff_note() == ""
+    assert t.det.no_change_streak() == 0
+
+
+# ── 未确认编辑闸门（mio-cua _unconfirmed_edit） ─────────────────────────
+
+
+def _agent(monkeypatch):
+    from server.services.executor import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "_EDIT_CONFIRM_ENABLED", True)
+    return agent_mod.ExecutionAgent()
+
+
+def test_done_rejected_right_after_typing(monkeypatch):
+    a = _agent(monkeypatch)
+    a._action_evidence = [
+        {"tool": "type_text", "target": "文件名输入框", "state_changed": True,
+         "verified": True, "via": None},
+    ]
+    a._observation_count = 1
+    rej = a._gate_mark_step_done("done", "输入框 value 已变化，步骤完成")
+    assert rej is not None
+    assert rej["error_code"] == "done_unconfirmed_edit"
+    assert "提交" in rej["hint"]
+
+
+def test_done_passes_after_enter(monkeypatch):
+    a = _agent(monkeypatch)
+    a._action_evidence = [
+        {"tool": "type_text", "target": "文件名输入框", "state_changed": True,
+         "verified": True, "via": None},
+        {"tool": "press_key", "target": "enter", "state_changed": False,
+         "verified": True, "via": None},
+    ]
+    a._observation_count = 1
+    assert a._gate_mark_step_done("done", "输入后已回车确认") is None
+
+
+def test_done_gate_second_call_release(monkeypatch):
+    """防死锁：第二次 mark_step_done 必须放行（沿用 done gate 规则）。"""
+    a = _agent(monkeypatch)
+    a._action_evidence = [
+        {"tool": "type_text", "target": "搜索框", "state_changed": True,
+         "verified": True, "via": None},
+    ]
+    a._observation_count = 1
+    assert a._gate_mark_step_done("done", "x" * 10) is not None
+    assert a._gate_mark_step_done("done", "x" * 10) is None
+
+
+def test_unconfirmed_edit_gate_disabled(monkeypatch):
+    from server.services.executor import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "_EDIT_CONFIRM_ENABLED", False)
+    a = agent_mod.ExecutionAgent()
+    a._action_evidence = [
+        {"tool": "type_text", "target": "搜索框", "state_changed": True,
+         "verified": True, "via": None},
+    ]
+    a._observation_count = 1
+    # state_changed=true 的强证据本来就该放行；闸门关闭时不额外拦
+    assert a._gate_mark_step_done("done", "x" * 10) is None
+
+
+def test_click_counts_as_confirmation(monkeypatch):
+    a = _agent(monkeypatch)
+    a._action_evidence = [
+        {"tool": "type_text", "target": "搜索框", "state_changed": True,
+         "verified": True, "via": None},
+        {"tool": "click", "target": "确定", "state_changed": True,
+         "verified": True, "via": None},
+    ]
+    a._observation_count = 1
+    assert a._gate_mark_step_done("done", "x" * 10) is None
+
+
+# ── 恢复的进程名上下文不变量 ────────────────────────────────────────────
+
+
+def test_recovery_skipped_on_context_mismatch():
+    """focus 后前台进程变了：原样重发会把动作打到别的应用，必须跳过。"""
+    calls = []
+    flags = {"ok": False}  # verify_context 读它：False=上下文漂了
+
+    r = Recovery(
+        dispatch=lambda n, a: calls.append(n) or {"success": True},
+        focus=lambda: None,
+        wait_s=0,
+        enabled=True,
+        verify_context=lambda: flags["ok"],
+    )
+    out = r.recover(
+        "click", {"element_id": "1"},
+        {"success": False, "error_code": "pattern_failed"},
+    )
+    assert out is not None
+    assert out.get("recovery_skipped") == "context_mismatch"
+    assert calls == []  # 没有真正重发
+    assert "重新观察" in out["hint"]
+
+
+def test_recovery_proceeds_when_context_intact():
+    calls = []
+
+    r = Recovery(
+        dispatch=lambda n, a: calls.append(n) or {"success": True},
+        focus=lambda: None,
+        wait_s=0,
+        enabled=True,
+        verify_context=lambda: True,
+    )
+    out = r.recover(
+        "click", {"element_id": "1"},
+        {"success": False, "error_code": "pattern_failed"},
+    )
+    assert out is not None and out["success"] is True
+    assert calls == ["click"]
+
+
+def test_recovery_context_checker_failure_is_fail_open():
+    """verify_context 自己抛异常：放行重发（上下文信息缺失不构成拦下理由）。"""
+    calls = []
+
+    def boom():
+        raise RuntimeError("pid gone")
+
+    r = Recovery(
+        dispatch=lambda n, a: calls.append(n) or {"success": True},
+        focus=lambda: None,
+        wait_s=0,
+        enabled=True,
+        verify_context=boom,
+    )
+    out = r.recover(
+        "click", {"element_id": "1"},
+        {"success": False, "error_code": "pattern_failed"},
+    )
+    assert out is not None and out["success"] is True
+    assert calls == ["click"]
+
+
+# ── agent 侧进程名锚点（dispatch 记锚 / focus 后校验） ──────────────────
+
+
+def test_verify_action_process_uses_dispatch_anchor(monkeypatch):
+    from server.services.executor import agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "_RECOVERY_ENABLED", True)
+    a = agent_mod.ExecutionAgent()
+
+    class _Bridge:
+        def __init__(self):
+            self.name = "notepad.exe"
+
+        def live_process_name(self):
+            return self.name
+
+    a._uia = _Bridge()
+    a._action_process = "notepad.exe"
+    assert a._verify_action_process() is True
+    a._uia.name = "chrome.exe"
+    assert a._verify_action_process() is False
+
+
+def test_verify_action_process_fail_open_without_info(monkeypatch):
+    from server.services.executor import agent as agent_mod
+
+    a = agent_mod.ExecutionAgent()  # 无桥、无锚点
+    assert a._verify_action_process() is True
+    a._action_process = None
+    assert a._verify_action_process() is True
+
